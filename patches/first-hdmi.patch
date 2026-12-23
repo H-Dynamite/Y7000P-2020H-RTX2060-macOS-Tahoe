@@ -1,0 +1,401 @@
+diff --git a/kexts/NVRMFB/fb/nvrm-fb.cpp b/kexts/NVRMFB/fb/nvrm-fb.cpp
+--- a/kexts/NVRMFB/fb/nvrm-fb.cpp
++++ b/kexts/NVRMFB/fb/nvrm-fb.cpp
+@@ -34,6 +34,7 @@
+ #include "../nvrm_eld.h"
+ #include "../nvrm_igpu_proxy.h"
+ #include "../nvrm_audio_match.h"
++#include <libkern/version.h>
+ #include "../../NMHDA/nmhda_topology.h"
+ #include <libkern/c++/OSArray.h>
+ 
+@@ -567,7 +568,12 @@
+     uint64_t fPxBase = 0, fPxBytes = 0;
+     uint32_t fPxW = 0, fPxH = 0, fPxPitch = 0;
+     IOMemoryMap *fPxMap = nullptr;
+-    bool proxyFind();
++    bool proxyFind(IOService *inspect = nullptr);
++    bool fFirstHDMI = false, fFirstReady = false;
++    IOService *fFirstPCI = nullptr;
++    unsigned fSenseRetries = 0;
++    bool initAperture(NvU32 pitchAlign);
++    bool activateFirstHDMI(const NvKmsKapiDynamicDisplayParams &dd);
+     bool proxyMap();
+     bool fInternal = false;     // NVKMS static display info: laptop panel (eDP/LVDS)
+     // Variable refresh rate (boot-arg nvfbvrr=1): the display supports it, WindowServer asked for it, and the vertical range
+@@ -1297,6 +1303,9 @@
+         FBLOG("declareEventInterest FAILED");
+     else
+         FBLOG("declareEventInterest ok (dpy-changed | dynamic-dpy-connected | flip-occurred)");
++    // Shared enumeration, protected by startLock. An ambiguous scan is
++    // not proof of a disconnected port. Never claim a firmware display.
++    static bool blank400;
+     if (gNDpy < 0) {
+         NvU32 n = 0; NvKmsKapiDisplay handles[NVKMS_KAPI_MAX_CONNECTORS * 2];
+         if (!fKms->getDisplays(fDev, &n, NULL) || n == 0) { FBLOG("getDisplays: none"); return false; }
+@@ -1307,13 +1316,17 @@
+         struct NvKmsKapiDynamicDisplayParams *dd = (struct NvKmsKapiDynamicDisplayParams *)IOMalloc(sizeof *dd);
+         if (!dd) return false;
+         gNDpy = 0;
++        bool reliable = n < sizeof handles / sizeof handles[0], listed400 = false;
+         for (NvU32 i = 0; i < n; i++) {
+             nvu_zero(dd, sizeof *dd); dd->handle = handles[i];
+             if (!nvrmDynamicDisplayInfo(fKms, fDev, dd)) {
++                reliable = false;
+                 FBLOG("dpy %u/%u 0x%x: getDynamicDisplayInfo FAILED", i, n, handles[i]);
+                 continue;
+             }
+             struct NvKmsKapiStaticDisplayInfo si = {};
++            if (dd->connected) reliable = false;
++            else if (handles[i] == 0x400) listed400 = true;
+             NvBool gs = dd->connected ? fKms->getStaticDisplayInfo(fDev, handles[i], &si) : NV_FALSE;
+             FBLOG("dpy %u/%u 0x%x: connected %u edid %u B connector 0x%x headMask 0x%x internal %u%s",
+                   i, n, handles[i], dd->connected, dd->edid.bufferSize,
+@@ -1328,6 +1341,7 @@
+             r->edidSize = dd->edid.bufferSize > sizeof r->edid ? (NvU32)sizeof r->edid : dd->edid.bufferSize;
+             nvu_copy(r->edid, dd->edid.buffer, r->edidSize);
+         }
++        blank400 = reliable && listed400 && gNDpy == 0;
+         IOFree(dd, sizeof *dd);
+         if (getProvider()) getProvider()->setProperty("connected-displays", (unsigned long long)gNDpy, 32);
+         FBLOG("ENUMERATED: %d connected display(s) of %u handle(s), %u heads available",
+@@ -1400,6 +1414,31 @@
+         fProxy = true; fCurId = kModeId; fBootConsole = true;
+         FBLOG("fb0: no NVIDIA display; PROXY for the integrated GPU's panel %ux%u pitch %u: the NVIDIA GPU renders and "
+               "frames are copied to the panel's framebuffer", fPxW, fPxH, fPxPitch);
++        return true;
++    }
++    if (fFirstPCI && blank400 && gNDpyBoot == 0 && gNDpy == 0 &&
++        fNumHeads && fNumHeads <= 8 && fConnectNotify && proxyFind(fFirstPCI)) {
++        // Keep the login desktop on Intel. Only allocate an offline aperture;
++        // there is no fake EDID, physical head, link or scanout surface yet.
++        fFirstHDMI = fDpyLost = true;
++        fHotplugBorn = false;
++        fW = 1920; fH = 1080;
++        if (!nvrmCheckedPitch(fW, pitchAlign, &fPitch)) return false;
++        fSize = nvrmfb_scanout_bytes(fW, fH, pitchAlign);
++        if (!fSize || fSize > (16ull << 20)) return false;
++        fAllocSize = fModesAllocSize = fSize;
++        fPitchAlign = pitchAlign;
++        fRasterW = fRasterMaxW = fScalerMaxW = fW;
++        fRasterH = fScalerMaxH = fH;
++        fMode.timings.hVisible = fW; fMode.timings.vVisible = fH;
++        fMode.timings.refreshRate = 60000;
++        if (!initAperture(pitchAlign)) { fFirstHDMI = false; return false; }
++        // Keep slot 0 for this port even if a second connector arrives first.
++        // Its connected flag stays false until the physical modeset succeeds.
++        nvu_zero(&gDpy[0], sizeof gDpy[0]);
++        gDpy[0].handle = 0x400;
++        gNDpy = 1;
++        FBLOG("first-hdmi: reserved offline fb0 for 0x400");
+         return true;
+     }
+     if (gNDpy <= 0 || fIndex >= (unsigned)gNDpy) {
+@@ -1547,6 +1586,11 @@
+               fW, fH, fPitch, fScalerMaxW, fScalerMaxH, fAllocSize / 1024, fSize / 1024);
+     }
+     FBLOG("display 0x%x head %u connector 0x%x mode %ux%u @%u pitch %u size %llu KB", fDisplay, fHead, fConnector, fW, fH, fMode.timings.refreshRate, fPitch, fSize / 1024);
++    return initAperture(pitchAlign);
++}
++
++bool NVRMNVDAFramebuffer::initAperture(NvU32 pitchAlign)
++{
+     NvU64 consBase = 0, consEnd = 0;
+     {
+         PE_Video pv; nvu_zero(&pv, sizeof pv);
+@@ -1561,7 +1605,7 @@
+         }
+     }
+     bool consoleSilenced = false;
+-    if (fIndex == 0 && getPlatform()) {
++    if (!fFirstHDMI && fIndex == 0 && getPlatform()) {
+         getPlatform()->setConsoleInfo(0, kPEDisableScreen);
+         consoleSilenced = true;
+         FBLOG("kernel console DISABLED (kPEDisableScreen) before allocating");
+@@ -1570,7 +1614,7 @@
+     int apertureRounds = 0;
+     bool haveAperture = false;
+     struct { struct NvKmsKapiMemory *m; void *k; void *u; } parked[8]; int nParked = 0;
+-    for (int round = 0; round < 10 && !haveAperture; round++) {
++    for (int round = 0; round < (fFirstHDMI ? 1 : 10) && !haveAperture; round++) {
+      apertureRounds = round;
+      if (round) {
+         FBLOG("aperture retry round %d: BAR1 not CPU-writable yet -- waiting 5 s, then rolling again", round);
+@@ -1616,6 +1660,8 @@
+               (kernelPhys == userPhys) ? "(same)" : "(different)");
+         bool onConsole = (consEnd > consBase) && kernelPhys
+                          && (kernelPhys < consEnd) && ((kernelPhys + fMemBytes) > consBase);
++        if (fFirstHDMI && consEnd > consBase && userPhys &&
++            userPhys < consEnd && userPhys + fMemBytes > consBase) onConsole = true;
+         if (onConsole && nParked < 8) {
+             FBLOG("%s attempt %d: 0x%llx+%llu OVERLAPS the console 0x%llx..0x%llx -- parking it "
+                   "and re-rolling", what, attempt, kernelPhys, fSize, consBase, consEnd);
+@@ -1667,6 +1713,11 @@
+               "light a head at memory WindowServer cannot reach");
+         if (consoleSilenced && getPlatform()) getPlatform()->setConsoleInfo(0, kPEEnableScreen);
+         return false;
++    }
++    if (fFirstHDMI) {
++        if (!fKva || fMemBytes != fSize) return false;
++        bzero(fKva, fMemBytes);
++        return true;
+     }
+     publishTimingCaps();
+     publishStartupTiming();
+@@ -2029,6 +2080,91 @@
+         master->notifyConnectionChanged(500);
+     }
+ }
++// First physical plug into the offline Intel + TU106 framebuffer. Only accept
++// a complete EDID and a validated 1080p mode that fits the existing mapping.
++static bool firstHDMIEdidOK(const NvU8 *p, NvU32 bytes)
++{
++    static const NvU8 hdr[] = {0,255,255,255,255,255,255,0};
++    if (!p || bytes < 128 || bytes > NVKMS_KAPI_EDID_BUFFER_SIZE ||
++        memcmp(p, hdr, sizeof hdr) || bytes != (NvU32)(1 + p[126]) * 128u) return false;
++    for (NvU32 off = 0; off < bytes; off += 128) {
++        unsigned sum = 0;
++        for (unsigned j = 0; j < 128; ++j) sum += p[off+j];
++        if (sum & 255) return false;
++    }
++    return true;
++}
++
++// hotplugFire holds startLock throughout. switchMode uses its recursive gate.
++// Only send the connect interrupt after dropping the gate.
++bool NVRMNVDAFramebuffer::activateFirstHDMI(const NvKmsKapiDynamicDisplayParams &dd)
++{
++    if (!fFirstHDMI || !fFirstReady || !fNumHeads || fNumHeads > 8 || fIndex || gFBs[0] != this ||
++        gNDpy < 1 || gDpy[0].handle != 0x400 || dd.handle != 0x400 || !dd.connected || dd.overrideEdid ||
++        fSubmissionFaulted || OSAddAtomic(0, &fStopping) || !rmGpuReady() ||
++        !firstHDMIEdidOK(dd.edid.buffer, dd.edid.bufferSize)) return false;
++
++    NvKmsKapiStaticDisplayInfo si = {};
++    if (!fKms->getStaticDisplayInfo(fDev, dd.handle, &si) ||
++        si.internal || si.isDpMST || si.connectorHandle != 3 ||
++        nvrmQueryHdaConnectorType(fKms, fDev, si.connectorHandle) != 0x800) return false;
++    const NvU32 available = si.headMask & ~gHeadsTaken & ((1u << fNumHeads) - 1u);
++    if (!available) return false;
++    NvKmsKapiDisplayMode picked = {};
++    bool found = false;
++    for (NvU32 i = 0; i < 256; ++i) {
++        NvKmsKapiDisplayMode m = {};
++        NvBool valid = NV_FALSE, preferred = NV_FALSE;
++        const int rc = fKms->getDisplayMode(fDev, dd.handle, i, &m, &valid, &preferred);
++        if (rc < 0) break;
++        const auto &t = m.timings;
++        if (!rc || !valid || t.hVisible != 1920 || t.vVisible != 1080 ||
++            t.flags.interlaced || t.flags.doubleScan || !t.pixelClockHz ||
++            t.hTotal <= t.hVisible || t.vTotal <= t.vVisible ||
++            t.refreshRate < 59000 || t.refreshRate > 61000 ||
++            !nvrmfb_scanout_fits(t.hVisible, t.vVisible, fPitchAlign, fMemBytes)) continue;
++        picked = m;
++        found = true;
++        if (preferred) break;
++    }
++    if (!found) { FBLOG("first-hdmi: no validated 1080p60 mode"); return false; }
++
++    fHead = (NvU32)__builtin_ctz(available);
++    fOwnsHead = true;
++    gHeadsTaken |= 1u << fHead;
++    fDisplay = dd.handle;
++    fConnector = si.connectorHandle;
++    const IOReturn rc = switchMode(kModeId, picked, 1920, 1080, 0);
++    if (rc != kIOReturnSuccess) {
++        // A lost GPU completion must retain its head and pinned resources.
++        if (!fSubmissionFaulted) {
++            gHeadsTaken &= ~(1u << fHead);
++            fOwnsHead = false;
++            fDisplay = 0; fConnector = 0; fHead = 0;
++        }
++        FBLOG("first-hdmi: modeset refused (0x%x)", rc);
++        return false;
++    }
++    auto &r = gDpy[0];
++    r.connected = NV_TRUE; r.headMask = si.headMask; r.connector = fConnector;
++    r.hdaConnectorType = 0x800; r.vrr = dd.vrrSupported;
++    r.edidSize = dd.edid.bufferSize;
++    nvu_copy(r.edid, dd.edid.buffer, r.edidSize);
++    fBootMode = fKmsMode = fMode; fHaveKmsMode = true;
++    fBootW = fW; fBootH = fH; fBootPitch = fPitch;
++    fBootInDT = false; fNDT = 0;
++    fVrrSupported = r.vrr && vrrAllowed();
++    takeEdid(r.edid, r.edidSize);
++    clock_interval_to_deadline(15000, kMillisecondScale, &fBlackLutDeadline);
++    fFirstHDMI = false;
++    fDpyLost = false;
++    publishTimingCaps();
++    publishStartupTiming();
++    if (getProvider()) getProvider()->setProperty("connected-displays", (unsigned long long)gNDpy, 32);
++    FBLOG("first-hdmi: 0x400 online on head %u (1080p60)", fHead);
++    return true;
++}
++
+ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
+ {
+     NVRMNVDAFramebuffer *me = gFB;
+@@ -2049,6 +2185,20 @@
+         for (int k = 0; k < gNDpy; k++) if (gDpy[k].handle == handles[i]) { known = true; kdpy = k; break; }
+         nvu_zero(dd, sizeof *dd); dd->handle = handles[i];
+         bool dynOk = nvrmDynamicDisplayInfo(me->fKms, me->fDev, dd);
++        if (known && kdpy == 0 && me->fFirstHDMI) {
++            // The normal reconnect path requires a previously lit head.
++            if (!sl || !dynOk || !me->fFirstReady || nnotify >= sizeof notify / sizeof notify[0]) continue;
++            if (!dd->connected) { me->fSenseRetries = 0; continue; }
++            if (me->fSenseRetries >= 3) continue;
++            ++me->fSenseRetries;
++            if (me->activateFirstHDMI(*dd)) {
++                me->retain();
++                notify[nnotify++] = me;
++            } else if (!me->fSubmissionFaulted && me->fSenseRetries < 3) {
++                hotplugKick();
++            }
++            continue;
++        }
+         if (known) {
+             // 1401/driver issue #110: switching the monitor to another input and back left it with no picture. The link
+             // drops, the head stops scanning out, and this path skipped every display it already knew. A known display
+@@ -2363,6 +2513,7 @@
+                                             struct NvKmsKapiModeSetReplyConfig *rep, NvBool commit, bool bootstrap,
+                                             bool cursorOnly, bool frame)
+ {
++    if (fFirstHDMI && !fOwnsHead) return NV_FALSE;
+     if (!fKms || !fDev || !cfg || !rep || fHead >= 8 || fSubmissionFaulted) return NV_FALSE;
+     {   // a full mode set carries the variable-refresh state, so a mode change does not drop it
+         struct NvKmsKapiHeadRequestedConfig *vh = &cfg->headRequestedConfig[fHead];
+@@ -2645,6 +2796,7 @@
+         FBLOG("gamma: refused a table (%u channels, %u entries, %u bits)", channels, count, width);
+         return kIOReturnBadArgument;
+     }
++    if (fFirstHDMI && nvrmLutIsBlack(channels, count, width, data)) return kIOReturnSuccess;
+     if (nvrmLutIsBlack(channels, count, width, data) && fBlackLutDeadline &&
+         mach_absolute_time() < fBlackLutDeadline) {
+         FBLOG("gamma: all-black table ignored after a reconnect (previous LUT kept)");
+@@ -3057,7 +3209,7 @@
+     // A new mode set starts the tries over.
+     me->fVblTicks++;
+     if (me->fModeSetTicks == 0) me->fHwVblTries = 0;
+-    if (me->fHwVblWanted && !me->fHwVblCb && (sFlipLatched[me->fHead] > 0 || me->fModeSetTicks >= 60) &&
++    if (!me->fFirstHDMI && me->fHwVblWanted && !me->fHwVblCb && (sFlipLatched[me->fHead] > 0 || me->fModeSetTicks >= 60) &&
+         (me->fHwVblTries == 0 || hwVblRetryDue(me->fHwVblTries, me->fVblTicks - me->fHwVblTickAtTry))) {
+         me->fHwVblTries++; me->fHwVblTickAtTry = me->fVblTicks;
+         me->fHwVblCb = me->fKms->registerVblankIntrCallback(me->fDev, me->fHead, hwVblIntr, (NvU64)(uintptr_t)me);
+@@ -3134,6 +3286,7 @@
+         FBLOG("applyMode: skipped (console aperture mode -- the GOP drives this panel)");
+         fModeSet = true; return true;
+     }
++    if (fFirstHDMI) return false;
+     if (fModeSet) return true;
+     struct NvKmsKapiRequestedModeSetConfig *cfg = (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
+     struct NvKmsKapiModeSetReplyConfig *rep = (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *rep);
+@@ -3268,6 +3421,21 @@
+     fConnectNotify = nvrmfbCall(connectNotifyFire, this);
+     if (!fConnectNotify) { FBLOG("fb%u: connect notification allocation failed -- refusing to start", fIndex); return false; }
+     nvrmDiscoverBar1(provider, &fBarLen, &fBar1Base);
++    // Opt-in only: Tahoe, mobile TU106, Intel-hosted console, no surround.
++    UInt32 hdmi = 0, surround = 0, resetMode = 0;
++    if (!fIndex && version_major == 25 && PE_parse_boot_argn("nvfbfirst", &hdmi, sizeof hdmi) &&
++        hdmi == 0x400 && PE_parse_boot_argn("gfxrst", &resetMode, sizeof resetMode) && resetMode == 4 &&
++        !(PE_parse_boot_argn("nvfbsurround", &surround, sizeof surround) && surround)) {
++        IOService *pci = provider;
++        while (pci && !pci->metaCast("IOPCIDevice")) pci = pci->getProvider();
++        OSData *id = pci ? OSDynamicCast(OSData, pci->getProperty("device-id")) : nullptr;
++        if (id && id->getLength() >= 2) {
++            const UInt8 *v = (const UInt8 *)id->getBytesNoCopy();
++            OSData *vendor = OSDynamicCast(OSData, pci->getProperty("vendor-id"));
++            const UInt8 *u = vendor && vendor->getLength() >= 2 ? (const UInt8 *)vendor->getBytesNoCopy() : nullptr;
++            if (u && u[0] == 0xde && u[1] == 0x10 && v && v[0] == 0x15 && v[1] == 0x1f) fFirstPCI = pci;
++        }
++    }
+     FBLOG("BAR1 metadata: %llu MB at 0x%llx; normal surface budget %llu MB",
+           (unsigned long long)(fBarLen >> 20), (unsigned long long)fBar1Base,
+           (unsigned long long)(nvrmVramBudget(fBarLen) >> 20));
+@@ -3345,7 +3513,13 @@
+     if (fInternal) publishBacklight();   // before super::start(): IOFramebuffer::open looks for "backlight"
+     publishDdcBus();                     // before super::start() too: IOFramebuffer::open creates the I2C interface from it
+     if (!super::start(provider)) {
+-        NVRMDisplayGate gate; if (gate.valid() && fOwnsHead) { gHeadsTaken &= ~(1u << fHead); fOwnsHead = false; }
++        NVRMDisplayGate gate;
++        if (gate.valid() && fFirstHDMI && gNDpy == 1 && gDpy[0].handle == 0x400) {
++            gNDpy = 0;
++            fFirstHDMI = false;
++            hotplugKick();
++        }
++        if (gate.valid() && fOwnsHead) { gHeadsTaken &= ~(1u << fHead); fOwnsHead = false; }
+         FBLOG("super::start failed after kapiInit succeeded"); return false;
+     }
+     fSleepTap = addFramebufferNotification(&NVRMNVDAFramebuffer::sleepTap, this, nullptr);
+@@ -3387,7 +3561,10 @@
+     registerPowerDriver(this, kFBPowerStates, 2);
+     FBLOG("registerPowerDriver(2 states) done");
+     FBLOG("started on %s", provider->getName());
+-    fbGuardCleared("the framebuffer has its scanout memory and a display mode");
++    if (fFirstHDMI) {
++        NVRMDisplayGate gate;
++        if (gate.valid()) { fFirstReady = true; hotplugKick(); }
++    } else fbGuardCleared("the framebuffer has its scanout memory and a display mode");
+     return true;
+ }
+ void NVRMNVDAFramebuffer::scheduleCall(thread_call_t call, uint64_t deadline)
+@@ -3519,10 +3696,15 @@
+ 
+ // The panel this head stands in for: boot-arg nvfbigpu=1, an Intel display-class device on the bus, and a 32-bit firmware
+ // console that is not inside this GPU's own BARs (nvrm_proxy_decide).
+-bool NVRMNVDAFramebuffer::proxyFind()
+-{
++bool NVRMNVDAFramebuffer::proxyFind(IOService *inspect)
++{
++    // In inspection mode only check the Intel console, never adopt it.
+     int on = 0;
+     PE_parse_boot_argn("nvfbigpu", &on, sizeof on);
++    if (inspect) {
++        if (on) return false;
++        on = 1;
++    }
+     PE_Video v; nvu_zero(&v, sizeof v);
+     struct nvrm_proxy_console c = {};
+     if (on && getPlatform() && getPlatform()->getConsoleInfo(&v) == kIOReturnSuccess) {
+@@ -3548,7 +3730,7 @@
+     }
+     struct nvrm_proxy_range bars[NVRM_PROXY_MAX_BARS] = {};
+     unsigned nb = 0;
+-    if (on) if (IOService *nub = pciNub()) {
++    if (on) if (IOService *nub = inspect ? inspect : pciNub()) {
+         IOItemCount n = nub->getDeviceMemoryCount();
+         for (IOItemCount i = 0; i < n && nb < NVRM_PROXY_MAX_BARS; i++) {
+             IODeviceMemory *m = (IODeviceMemory *)nub->getDeviceMemoryWithIndex(i);
+@@ -3556,6 +3738,7 @@
+         }
+     }
+     const enum nvrm_proxy_verdict why = nvrm_proxy_decide(on, &c, intel, bars, nb);
++    if (inspect) return nb > 0 && why == NVRM_PROXY_OK;
+     if (why != NVRM_PROXY_OK) {
+         if (on) FBLOG("nvfbigpu=1 but no proxy (reason %d: 1 off, 2 no console, 3 bad format, 4 too large, 5 no Intel GPU, 6 own console)", (int)why);
+         return false;
+@@ -3577,6 +3760,7 @@
+ {
+     FBLOG("enableController");
+     if (fProxy) return kIOReturnSuccess;
++    if (fFirstHDMI) return kIOReturnSuccess;
+     fEnableAbs = mach_absolute_time();
+     const bool ok = applyMode();
+     // A failed boot mode set must not fail the open. IOFramebuffer::open() marks a framebuffer whose enableController
+@@ -3608,6 +3792,7 @@
+               fIndex, (unsigned)mode, kModeChangeGateMs);
+         return kIOReturnTimeout;
+     }
++    if (fFirstHDMI) return kIOReturnOffline;
+     fNewIdOnce = 0;
+     if (depth != 0) return kIOReturnUnsupportedMode;
+     IOReturn result;
+diff --git a/tools/test_nvrmfb_open_survives_failed_modeset.py b/tools/test_nvrmfb_open_survives_failed_modeset.py
+--- a/tools/test_nvrmfb_open_survives_failed_modeset.py
++++ b/tools/test_nvrmfb_open_survives_failed_modeset.py
+@@ -39,6 +39,7 @@
+ static unsigned long long mach_absolute_time() { return 1; }
+ struct NVRMNVDAFramebuffer {
+     bool modeOk; unsigned long long fEnableAbs = 0; bool fHotplugBorn = true, fConnectFired = false; unsigned fIndex = 0;
++    bool fFirstHDMI = false;
+     bool fProxy = false;   // an NVIDIA head, not the proxy for another GPU's panel (which returns before the mode set)
+     int notified = 0, audio = 0;
+     explicit NVRMNVDAFramebuffer(bool ok) : modeOk(ok) {}

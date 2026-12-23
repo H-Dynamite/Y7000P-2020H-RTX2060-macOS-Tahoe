@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>LegionITEKeypad</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.LegionITEKeypad</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundlePackageType</key>
+	<string>KEXT</string>
+	<key>CFBundleVersion</key>
+	<string>0.1.0</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>LegionITEKeypad</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>local.LegionITEKeypad</string>
+			<key>IOClass</key>
+			<string>LegionITEKeypad</string>
+			<key>IOProbeScore</key>
+			<integer>10000</integer>
+			<key>IOPropertyMatch</key>
+			<dict>
+				<key>LocationID</key>
+				<integer>344981504</integer>
+				<key>PrimaryUsage</key>
+				<integer>16</integer>
+				<key>PrimaryUsagePage</key>
+				<integer>65417</integer>
+				<key>ProductID</key>
+				<integer>49408</integer>
+				<key>Transport</key>
+				<string>USB</string>
+				<key>VendorID</key>
+				<integer>1165</integer>
+			</dict>
+			<key>IOProviderClass</key>
+			<string>IOHIDInterface</string>
+		</dict>
+	</dict>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.iokit.IOHIDFamily</key>
+		<string>2.0</string>
+		<key>com.apple.kpi.iokit</key>
+		<string>20.0.0</string>
+		<key>com.apple.kpi.libkern</key>
+		<string>20.0.0</string>
+		<key>com.apple.kpi.mach</key>
+		<string>20.0.0</string>
+	</dict>
+</dict>
+</plist>

@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.patch text eol=lf whitespace=-blank-at-eol
+*.png binary
+*.jpg binary
+*.efi binary
+*.aml binary
+*.zip binary
+*.gz binary
+EFI/** -text
+licenses/** -text
